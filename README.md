@@ -58,3 +58,17 @@ store, signed loads, native and interpreter parity, and fallback on a
 changed fetch word. Instruction encodings and operands follow the
 [Renesas SH-1/SH-2/SH-DSP Software Manual](https://www.renesas.com/en/document/mas/sh-1sh-2sh-dsp-software-manual?r=1054686).
 See [LICENSE](LICENSE) for the project license.
+
+## Used by
+
+No public repository pins this core yet.
+
+---
+
+<p align="center">
+  <sub><b>R.A.I.D. — Retro AI Development</b> · a Discord for AI-assisted retro reverse-engineering, decomp &amp; recomp</sub>
+</p>
+
+<p align="center">
+  <a href="https://discord.gg/Ad9BwSzctP"><img src=".github/raid-discord.png" alt="Join the Retro AI Development (R.A.I.D.) Discord" width="200"></a>
+</p>

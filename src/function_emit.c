@@ -279,7 +279,10 @@ static void emit_body(FILE *out, const Body *body)
     fprintf(out, "static Sh2FunctionResult fn_%08" PRIx32 "(Sh2FunctionContext *context)\n{\n", body->entry);
     if (linear_byte_copy(body))
         fprintf(out, "    SH2_BIND_LINEAR_COPY(0x%08" PRIx32 ");\n", body->entry);
-    fprintf(out, "    Sh2FunctionRegisters regs = context->registers;\n"
+    fprintf(out, "    context->fault_delay_pending = false; context->fault_delay_target = 0;\n"
+                 "    bool in_delay_slot = false; uint32_t delay_destination = 0;\n"
+                 "    (void)in_delay_slot; (void)delay_destination;\n"
+                 "    Sh2FunctionRegisters regs = context->registers;\n"
                  "    Sh2FunctionRegisters *state = &regs;\n"
                  "    (void)state;\n    uint64_t cost = 0, instructions = 0;\n"
                  "    uint32_t pc_bias = context->pc & 0x%08" PRIx32 ";\n"
@@ -297,7 +300,8 @@ static void emit_body(FILE *out, const Body *body)
         fprintf(out, "pc_%08" PRIx32 ": {\n", pc);
         char literal[40];
         uint32_t unlowered_pc;
-        if (unlowered(body->image, op, pc, &unlowered_pc)) {
+        const bool unsupported = unlowered(body->image, op, pc, &unlowered_pc);
+        if (unsupported && unlowered_pc == pc) {
             fprintf(out, "    SH2_PUBLISH(SH2_PC(0x%08" PRIx32 ")); return SH2_FUNCTION_UNIMPLEMENTED;\n}\n",
                     unlowered_pc);
             continue;
@@ -346,8 +350,16 @@ static void emit_body(FILE *out, const Body *body)
         fputs(test ? (op.delayed ? "    cost += taken ? 2 : 1;\n" : "    cost += taken ? 3 : 1;\n") :
                      "    cost += 2;\n", out);
         fputs("    ++instructions;\n", out);
-        if (op.delayed)
+        if (op.delayed) {
+            if (unsupported) {
+                fprintf(out, "    context->fault_delay_pending = true; context->fault_delay_target = destination;\n"
+                             "    SH2_PUBLISH(SH2_PC(0x%08" PRIx32 ")); return SH2_FUNCTION_UNIMPLEMENTED;\n}\n", pc + 2);
+                continue;
+            }
+            fputs("    in_delay_slot = true; delay_destination = destination;\n", out);
             emit_operation(out, body->image, decode(body->image, pc + 2), pc + 2, "destination + 2");
+            fputs("    in_delay_slot = false;\n", out);
+        }
         if (indirect && !call(op.opcode) && !has_indirect_targets(body->image, pc)) {
             fprintf(out, "    SH2_UNBOUND(0x%08" PRIx32 ", destination);\n", pc);
         } else if (returns(op.opcode)) {
@@ -402,7 +414,7 @@ static void emit_support(FILE *out)
           "#define SH2_PUBLISH(at) do { SH2_COST(); context->pc = (at); context->registers = regs; } while (0)\n"
           "#define SH2_SAFE(at) do { SH2_COST(); if (!context->fuel && context->service) { SH2_PUBLISH(at); if (!context->service(context)) return SH2_FUNCTION_EXIT; regs = context->registers; } } while (0)\n"
           "#define SH2_IDLE(address, size, mask, zero) do { SH2_COST(); if (context->fuel && context->service && context->idle_poll && context->idle_poll(context, (address), (size), (mask), (zero))) { context->pending_cost += context->fuel; context->fuel = 0; } } while (0)\n"
-          "#define SH2_BUS_FAULT() do { SH2_PUBLISH(op_pc); return SH2_FUNCTION_FAULT; } while (0)\n"
+          "#define SH2_BUS_FAULT() do { context->fault_delay_pending = in_delay_slot; context->fault_delay_target = delay_destination; SH2_PUBLISH(op_pc); return SH2_FUNCTION_FAULT; } while (0)\n"
           "#define SH2_UNBOUND(at, target) do { SH2_PUBLISH(SH2_PC(at)); context->unbound_target = (target); context->has_unbound_target = true; return SH2_FUNCTION_FAULT; } while (0)\n"
           "#define SH2_RESOLVE(callee, target, at, name) const Sh2Function callee = name##_lookup(context, (target)); if (!callee) SH2_UNBOUND(at, target)\n"
           "#define SH2_TAIL(target, at, name) do { SH2_RESOLVE(callee, target, at, name); if (context->tail_transfer) context->tail_transfer(context->user, &name##_image, SH2_PC(at), (target)); SH2_PUBLISH(target); SH2_CHAIN(callee); } while (0)\n"

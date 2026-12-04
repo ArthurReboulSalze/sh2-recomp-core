@@ -95,7 +95,8 @@ static void emit_operation(FILE *out, const Sh2FunctionImage *image, Sh2Instruct
                 pc, (unsigned)image_word(image, pc), operation);
     else
         fprintf(out, "      %s;\n", operation);
-    fputs("      ++cost; ++instructions; }\n", out);
+    fprintf(out, "      ++cost; ++instructions;\n"
+                 "      SH2_COMPLETED(in_delay_slot ? delay_destination : SH2_PC(0x%08" PRIx32 "), false, 0); }\n", pc + 2);
 }
 
 typedef struct {
@@ -279,7 +280,7 @@ static void emit_body(FILE *out, const Body *body)
     fprintf(out, "static Sh2FunctionResult fn_%08" PRIx32 "(Sh2FunctionContext *context)\n{\n", body->entry);
     if (linear_byte_copy(body))
         fprintf(out, "    SH2_BIND_LINEAR_COPY(0x%08" PRIx32 ");\n", body->entry);
-    fprintf(out, "    context->fault_delay_pending = false; context->fault_delay_target = 0;\n"
+    fprintf(out, "    context->fault_delay_pending = false; context->fault_delay_target = 0; context->exit_after_instruction = false;\n"
                  "    bool in_delay_slot = false; uint32_t delay_destination = 0;\n"
                  "    (void)in_delay_slot; (void)delay_destination;\n"
                  "    Sh2FunctionRegisters regs = context->registers;\n"
@@ -351,6 +352,9 @@ static void emit_body(FILE *out, const Body *body)
                      "    cost += 2;\n", out);
         fputs("    ++instructions;\n", out);
         if (op.delayed) {
+            /* RTE reads its frame before the slot. If a successful read
+               invalidated code, finish the branch but interpret its slot. */
+            fprintf(out, "    SH2_COMPLETED(SH2_PC(0x%08" PRIx32 "), true, destination);\n", pc + 2);
             if (unsupported) {
                 fprintf(out, "    context->fault_delay_pending = true; context->fault_delay_target = destination;\n"
                              "    SH2_PUBLISH(SH2_PC(0x%08" PRIx32 ")); return SH2_FUNCTION_UNIMPLEMENTED;\n}\n", pc + 2);
@@ -414,6 +418,7 @@ static void emit_support(FILE *out)
           "#define SH2_PUBLISH(at) do { SH2_COST(); context->pc = (at); context->registers = regs; } while (0)\n"
           "#define SH2_SAFE(at) do { SH2_COST(); if (!context->fuel && context->service) { SH2_PUBLISH(at); if (!context->service(context)) return SH2_FUNCTION_EXIT; regs = context->registers; } } while (0)\n"
           "#define SH2_IDLE(address, size, mask, zero) do { SH2_COST(); if (context->fuel && context->service && context->idle_poll && context->idle_poll(context, (address), (size), (mask), (zero))) { context->pending_cost += context->fuel; context->fuel = 0; } } while (0)\n"
+          "#define SH2_COMPLETED(next_pc, delayed, target) do { if (context->exit_after_instruction) { context->exit_after_instruction = false; context->fault_delay_pending = (delayed); context->fault_delay_target = (target); SH2_PUBLISH(next_pc); return SH2_FUNCTION_EXIT; } } while (0)\n"
           "#define SH2_BUS_FAULT() do { context->fault_delay_pending = in_delay_slot; context->fault_delay_target = delay_destination; SH2_PUBLISH(op_pc); return SH2_FUNCTION_FAULT; } while (0)\n"
           "#define SH2_UNBOUND(at, target) do { SH2_PUBLISH(SH2_PC(at)); context->unbound_target = (target); context->has_unbound_target = true; return SH2_FUNCTION_FAULT; } while (0)\n"
           "#define SH2_RESOLVE(callee, target, at, name) const Sh2Function callee = name##_lookup(context, (target)); if (!callee) SH2_UNBOUND(at, target)\n"

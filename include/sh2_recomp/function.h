@@ -36,6 +36,9 @@ struct Sh2FunctionContext {
        the branch's already-computed destination still pending. */
     uint32_t fault_delay_target;
     bool has_unbound_target, sleeping, fault_delay_pending;
+    /* A successful memory callback may request a handover. The generated
+       instruction finishes writeback/flags and retires before leaving. */
+    bool exit_after_instruction;
     uint64_t fuel, pending_cost, pending_instructions;
     bool (*service)(Sh2FunctionContext *context);
     bool (*memory)(void *user, uint32_t address, unsigned size, bool write, uint32_t *value);

@@ -64,7 +64,7 @@ int main(int argc, char **argv)
 {
     Sh2FunctionImage image = {0};
     if (argc < 6 || !address(argv[4], &image.base)) {
-        fputs("usage: sh2-function-aot <image.bin> <new-output.c> <name> <base> "
+        fputs("usage: sh2-function-aot <image.bin> <new-output.c|-> <name> <base> "
               "[--alias=<mask>] [--targets=<hex-pairs.txt>] [--executed=<bitmap.bin>] "
               "[--follow-static] [--local-handoffs=<hex-pairs.txt>] <entry> [entry ...]\n", stderr);
         return 2;
@@ -154,12 +154,15 @@ int main(int argc, char **argv)
         fprintf(stderr, "Could not read local call handoffs: %s\n", handoff_path);
     image.local_handoffs = handoffs.targets;
     image.local_handoff_count = handoffs.target_count;
-    FILE *output = loaded_handoffs ? fopen(argv[2], "wbx") : NULL;
+    /* A build driver can own exclusive creation and pass an inherited stream,
+       including on C runtimes that do not implement fopen's x extension. */
+    const bool stream_output = strcmp(argv[2], "-") == 0;
+    FILE *output = loaded_handoffs ? (stream_output ? stdout : fopen(argv[2], "wbx")) : NULL;
     bool ok = false;
     if (output) {
         ok = sh2_emit_functions(output, stderr, argv[3], &image);
-        ok = fclose(output) == 0 && ok;
-        if (!ok)
+        ok = (stream_output ? fflush(output) : fclose(output)) == 0 && ok;
+        if (!ok && !stream_output)
             remove(argv[2]);
     }
     if (!ok)

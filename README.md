@@ -15,6 +15,12 @@ through `sh2_recomp/function.h`, `sh2_recomp/function_graph.h` and
 retirement, guarded memory operations and the SH7604 peripheral models.
 Board adapters keep ownership of their bus, clock domains and interrupt sources.
 
+`sh2-function-aot` accepts `-` for its output destination to write generated C
+to stdout. A build driver can create its own new output file exclusively and
+pass that stream, without depending on the host C runtime's `fopen` x mode.
+Diagnostics remain on stderr. This changes output ownership only, not emitted
+code or the runtime API; existing file-output callers need no change.
+
 Strict execution checks the current fetch word at the guest PC before
 calling a generated function. The separately linked interpreter shares the
 instruction semantics and can continue after a catalog miss. Decode misses,

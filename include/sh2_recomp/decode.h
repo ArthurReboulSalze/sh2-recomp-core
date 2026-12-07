@@ -141,7 +141,11 @@ typedef enum {
     SH2_OP_MOV_W_LOAD_GBR,
     SH2_OP_ROTCR,
     SH2_OP_TAS_B,
-    SH2_OP_SLEEP
+    SH2_OP_SLEEP,
+    SH2_OP_CMP_STR,
+    SH2_OP_ADDV,
+    SH2_OP_SUBV,
+    SH2_OP_NEGC
 } Sh2Opcode;
 
 typedef struct {

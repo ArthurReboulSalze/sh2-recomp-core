@@ -64,6 +64,53 @@ static inline Sh2StepResult sh2_op_addc(Sh2Context *context, unsigned rn, unsign
     return sh2_op_t(context, sh2_add_with_carry(&state->r[rn], state->r[rm], state->sr & SH2_SR_T));
 }
 
+/* ADDV, SUBV: T is the signed overflow. NEGC: Rn = 0 - Rm - T, T the borrow. CMP/STR: T when any byte of Rn equals the same byte of Rm
+   (SH-1/SH-2 programming manual, instruction descriptions). The arithmetic is shared with the function route's adapters
+   (function_operations.h). */
+static inline bool sh2_add_overflow(uint32_t *destination, uint32_t operand)
+{
+    const uint32_t a = *destination, sum = a + operand;
+    *destination = sum;
+    return ((~(a ^ operand) & (a ^ sum)) >> 31) != 0;
+}
+
+static inline bool sh2_subtract_overflow(uint32_t *destination, uint32_t operand)
+{
+    const uint32_t a = *destination, difference = a - operand;
+    *destination = difference;
+    return (((a ^ operand) & (a ^ difference)) >> 31) != 0;
+}
+
+static inline bool sh2_any_byte_equal(uint32_t a, uint32_t b)
+{
+    const uint32_t x = a ^ b;
+    return !(x & 0xFF000000u) || !(x & 0x00FF0000u) || !(x & 0x0000FF00u) || !(x & 0x000000FFu);
+}
+
+static inline Sh2StepResult sh2_op_addv(Sh2Context *context, unsigned rn, unsigned rm)
+{
+    return sh2_op_t(context, sh2_add_overflow(&context->state.r[rn], context->state.r[rm]));
+}
+
+static inline Sh2StepResult sh2_op_subv(Sh2Context *context, unsigned rn, unsigned rm)
+{
+    return sh2_op_t(context, sh2_subtract_overflow(&context->state.r[rn], context->state.r[rm]));
+}
+
+static inline Sh2StepResult sh2_op_negc(Sh2Context *context, unsigned rn, unsigned rm)
+{
+    Sh2State *state = &context->state;
+    uint32_t result = 0;
+    const bool borrow = sh2_subtract_with_borrow(&result, state->r[rm], state->sr & SH2_SR_T);
+    state->r[rn] = result;
+    return sh2_op_t(context, borrow);
+}
+
+static inline Sh2StepResult sh2_op_cmp_str(Sh2Context *context, unsigned rn, unsigned rm)
+{
+    return sh2_op_t(context, sh2_any_byte_equal(context->state.r[rn], context->state.r[rm]));
+}
+
 static inline Sh2StepResult sh2_op_subc(Sh2Context *context, unsigned rn, unsigned rm)
 {
     Sh2State *state = &context->state;

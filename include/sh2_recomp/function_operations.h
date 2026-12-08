@@ -23,6 +23,15 @@
 #define sh2_op_rotcr(c, i) sh2_op_t(c, sh2_shift_right_one(&regs.r[i], regs.sr & SH2_SR_T))
 #define sh2_op_addc(c, i, j) sh2_op_t(c, sh2_add_with_carry(&regs.r[i], regs.r[j], regs.sr & SH2_SR_T))
 #define sh2_op_subc(c, i, j) sh2_op_t(c, sh2_subtract_with_borrow(&regs.r[i], regs.r[j], regs.sr & SH2_SR_T))
+#define sh2_op_addv(c, i, j) sh2_op_t(c, sh2_add_overflow(&regs.r[i], regs.r[j]))
+#define sh2_op_subv(c, i, j) sh2_op_t(c, sh2_subtract_overflow(&regs.r[i], regs.r[j]))
+#define sh2_op_negc(c, i, j) do { \
+        uint32_t negc_result = 0; \
+        const bool negc_borrow = sh2_subtract_with_borrow(&negc_result, regs.r[j], regs.sr & SH2_SR_T); \
+        regs.r[i] = negc_result; \
+        sh2_op_t(c, negc_borrow); \
+    } while (0)
+#define sh2_op_cmp_str(c, i, j) sh2_op_t(c, sh2_any_byte_equal(regs.r[i], regs.r[j]))
 #define sh2_op_clrmac(c) (regs.mach = regs.macl = 0)
 #define sh2_op_muls_w(c, i, j) (regs.macl = sh2_signed_word_product(regs.r[i], regs.r[j]))
 #define sh2_op_mulu_w(c, i, j) (regs.macl = (regs.r[i] & 0xffffu) * (regs.r[j] & 0xffffu))

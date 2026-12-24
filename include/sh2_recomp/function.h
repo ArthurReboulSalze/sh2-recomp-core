@@ -52,6 +52,8 @@ struct Sh2FunctionContext {
        scheduler boundary. The emitter will re-read after servicing it. */
     bool (*idle_poll)(Sh2FunctionContext *context, uint32_t address, unsigned size, uint32_t mask,
                       bool wait_while_zero);
+    /* The storing instruction, set before memory() handles a store. pc stays the last published address. */
+    uint32_t access_pc;
 };
 
 static inline Sh2FunctionResult sh2_function_finish_tails(Sh2FunctionContext *context, Sh2FunctionResult result)
@@ -122,6 +124,14 @@ typedef struct {
     uint32_t offset, size;
 } Sh2FunctionCodeRange;
 
+/* An instruction the body reads from guest memory each time it runs. That memory must be mapped. */
+typedef struct {
+    uint32_t offset;
+    uint16_t mask;          /* The bits that change. The others identify the module like any code. */
+    uint16_t value_count;
+    const uint16_t *values; /* The words the body can execute. */
+} Sh2FunctionLiveWord;
+
 struct Sh2FunctionCode {
     uint32_t base, size, alias_mask;
     uint64_t hash, code_hash;
@@ -129,6 +139,8 @@ struct Sh2FunctionCode {
     const Sh2Function *index;
     const Sh2FunctionCodeRange *code;
     size_t code_count;
+    const Sh2FunctionLiveWord *live; /* Sorted by offset, all within code. */
+    size_t live_count;
 };
 
 static inline Sh2Function sh2_function_lookup(const Sh2FunctionCode *code, uint32_t pc)
@@ -155,14 +167,64 @@ static inline uint64_t sh2_function_hash_bytes(uint64_t hash, const uint8_t *byt
 
 #define SH2_FUNCTION_HASH_SEED UINT64_C(14695981039346656037)
 
+/* One big-endian word without the bits of ignore. */
+static inline uint64_t sh2_function_hash_word(uint64_t hash, const uint8_t *bytes, uint16_t ignore)
+{
+    const uint8_t kept[2] = {(uint8_t)(bytes[0] & ~(ignore >> 8)), (uint8_t)(bytes[1] & ~ignore)};
+    return sh2_function_hash_bytes(hash, kept, 2);
+}
+
+/* Live bits are not part of a module's identity. sh2_function_live_valid checks what they hold. */
 static inline uint64_t sh2_function_code_hash(const Sh2FunctionCode *code, const uint8_t *bytes)
 {
     uint64_t hash = SH2_FUNCTION_HASH_SEED;
+    size_t live = 0;
     for (size_t i = 0; i < code->code_count; ++i) {
-        const Sh2FunctionCodeRange range = code->code[i];
-        hash = sh2_function_hash_bytes(hash, bytes + range.offset, range.size);
+        uint32_t at = code->code[i].offset;
+        const uint32_t end = at + code->code[i].size;
+        for (; live < code->live_count && code->live[live].offset < end; ++live) {
+            const uint32_t word = code->live[live].offset;
+            hash = sh2_function_hash_bytes(hash, bytes + at, word - at);
+            hash = sh2_function_hash_word(hash, bytes + word, code->live[live].mask);
+            at = word + 2;
+        }
+        hash = sh2_function_hash_bytes(hash, bytes + at, end - at);
     }
     return hash;
+}
+
+static inline const Sh2FunctionLiveWord *sh2_function_live_at(const Sh2FunctionCode *code, uint32_t offset)
+{
+    size_t first = 0, last = code->live_count;
+    while (first < last) {
+        const size_t mid = first + (last - first) / 2;
+        if (code->live[mid].offset == offset)
+            return &code->live[mid];
+        if (code->live[mid].offset < offset)
+            first = mid + 1;
+        else
+            last = mid;
+    }
+    return NULL;
+}
+
+static inline bool sh2_function_live_allows(const Sh2FunctionLiveWord *live, uint16_t word)
+{
+    for (unsigned i = 0; i < live->value_count; ++i)
+        if (live->values[i] == word)
+            return true;
+    return false;
+}
+
+/* Whether every live word holds a value the module can execute. */
+static inline bool sh2_function_live_valid(const Sh2FunctionCode *code, const uint8_t *bytes)
+{
+    for (size_t i = 0; i < code->live_count; ++i) {
+        const uint8_t *word = bytes + code->live[i].offset;
+        if (!sh2_function_live_allows(&code->live[i], (uint16_t)((uint16_t)word[0] << 8 | word[1])))
+            return false;
+    }
+    return true;
 }
 
 #ifdef __cplusplus

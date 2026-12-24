@@ -60,18 +60,65 @@ static bool load_targets(const char *path, Sh2FunctionImage *image)
     return true;
 }
 
+/* One word per line, all hexadecimal: <address> <mask> <value> [<value> ...]. */
+static bool load_live_words(const char *path, Sh2FunctionImage *image)
+{
+    FILE *input = fopen(path, "r");
+    if (!input)
+        return false;
+    Sh2LiveWord *rows = NULL;
+    size_t used = 0;
+    char line[4096];
+    bool ok = true;
+    while (ok && fgets(line, sizeof(line), input)) {
+        uint32_t pc, mask, value;
+        uint16_t *values = malloc(sizeof(line) / 2 * sizeof(*values));
+        int at = 0, length;
+        size_t count = 0;
+        ok = values && strlen(line) + 1 < sizeof(line) &&
+             sscanf(line, "%" SCNx32 " %" SCNx32 "%n", &pc, &mask, &at) == 2 && mask <= UINT16_MAX;
+        while (ok && sscanf(line + at, "%" SCNx32 "%n", &value, &length) == 1) {
+            ok = value <= UINT16_MAX;
+            values[count++] = (uint16_t)value;
+            at += length;
+        }
+        ok = ok && !line[at + strspn(line + at, " \r\n")];
+        Sh2LiveWord *grown = ok ? realloc(rows, (used + 1) * sizeof(*rows)) : NULL;
+        if (!grown) {
+            free(values);
+            ok = false;
+            break;
+        }
+        rows = grown;
+        rows[used++] = (Sh2LiveWord){pc & ~image->alias_mask, (uint16_t)mask, values, count};
+    }
+    ok = ok && feof(input) && !ferror(input);
+    fclose(input);
+    image->live = rows;
+    image->live_count = used;
+    return ok;
+}
+
+static void free_live_words(Sh2FunctionImage *image)
+{
+    for (size_t i = 0; i < image->live_count; ++i)
+        free((void *)image->live[i].values);
+    free((void *)image->live);
+}
+
 int main(int argc, char **argv)
 {
     Sh2FunctionImage image = {0};
     if (argc < 6 || !address(argv[4], &image.base)) {
         fputs("usage: sh2-function-aot <image.bin> <new-output.c|-> <name> <base> "
               "[--alias=<mask>] [--targets=<hex-pairs.txt>] [--executed=<bitmap.bin>] "
-              "[--follow-static] [--local-handoffs=<hex-pairs.txt>] <entry> [entry ...]\n", stderr);
+              "[--follow-static] [--local-handoffs=<hex-pairs.txt>] [--live-words=<hex-rows.txt>] <entry> [entry ...]\n", stderr);
         return 2;
     }
     const char *target_path = NULL;
     const char *bitmap_path = NULL;
     const char *handoff_path = NULL;
+    const char *live_path = NULL;
     int first_entry = 5;
     while (first_entry < argc) {
         const char *option = argv[first_entry];
@@ -86,6 +133,8 @@ int main(int argc, char **argv)
             image.follow_static = true;
         } else if (strncmp(option, "--local-handoffs=", 17) == 0) {
             handoff_path = option + 17;
+        } else if (strncmp(option, "--live-words=", 13) == 0) {
+            live_path = option + 13;
         } else {
             break;
         }
@@ -149,15 +198,19 @@ int main(int argc, char **argv)
     }
 
     Sh2FunctionImage handoffs = {.alias_mask = image.alias_mask};
-    const bool loaded_handoffs = !handoff_path || load_targets(handoff_path, &handoffs);
-    if (!loaded_handoffs)
+    bool loaded_rows = !handoff_path || load_targets(handoff_path, &handoffs);
+    if (!loaded_rows)
         fprintf(stderr, "Could not read local call handoffs: %s\n", handoff_path);
     image.local_handoffs = handoffs.targets;
     image.local_handoff_count = handoffs.target_count;
+    if (live_path && !load_live_words(live_path, &image)) {
+        fprintf(stderr, "Could not read live code words: %s\n", live_path);
+        loaded_rows = false;
+    }
     /* A build driver can own exclusive creation and pass an inherited stream,
        including on C runtimes that do not implement fopen's x extension. */
     const bool stream_output = strcmp(argv[2], "-") == 0;
-    FILE *output = loaded_handoffs ? (stream_output ? stdout : fopen(argv[2], "wbx")) : NULL;
+    FILE *output = loaded_rows ? (stream_output ? stdout : fopen(argv[2], "wbx")) : NULL;
     bool ok = false;
     if (output) {
         ok = sh2_emit_functions(output, stderr, argv[3], &image);
@@ -171,6 +224,7 @@ int main(int argc, char **argv)
     free(bitmap);
     free((void *)image.targets);
     free((void *)handoffs.targets);
+    free_live_words(&image);
     free(entries);
     return ok ? 0 : 1;
 }

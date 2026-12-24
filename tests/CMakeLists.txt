@@ -58,6 +58,15 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/fixture_function.c"
 add_executable(sh2_function_execution function_execution.c "${CMAKE_CURRENT_BINARY_DIR}/fixture_function.c")
 target_link_libraries(sh2_function_execution PRIVATE sh2-recomp-core::core)
 add_test(NAME sh2_function_execution COMMAND sh2_function_execution)
+add_executable(sh2_generate_live_words generate_live_words.c)
+target_link_libraries(sh2_generate_live_words PRIVATE sh2_catalog_emitter)
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/live_words_function.c"
+ COMMAND sh2_generate_live_words "${CMAKE_CURRENT_BINARY_DIR}/live_words_function.c"
+ DEPENDS sh2_generate_live_words VERBATIM)
+add_executable(sh2_live_words_test live_words_test.c "${CMAKE_CURRENT_BINARY_DIR}/live_words_function.c")
+target_link_libraries(sh2_live_words_test PRIVATE sh2-recomp-core::core)
+add_test(NAME sh2_live_words COMMAND sh2_live_words_test)
+add_test(NAME sh2_live_word_rules COMMAND sh2_generate_live_words)
 add_executable(sh2_generate_arithmetic generate_arithmetic.c)
 target_link_libraries(sh2_generate_arithmetic PRIVATE sh2_catalog_emitter)
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/arithmetic_function.c"

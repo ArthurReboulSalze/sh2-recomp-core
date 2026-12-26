@@ -54,7 +54,18 @@ struct Sh2FunctionContext {
                       bool wait_while_zero);
     /* The storing instruction, set before memory() handles a store. pc stays the last published address. */
     uint32_t access_pc;
+    /* The body is entered where there is no safepoint: see sh2_function_goes_on(). Set right before that, and cleared by the body. */
+    bool goes_on;
 };
+
+/* Safepoints follow from the program alone: one lies where a call arrives, and one at the target of a branch or jump that does not go
+   forward. A jump forward, a return, and running on into the next instruction have none, also where a function begins there. So a
+   program stops at the same clocks whichever of its addresses are entries. */
+static inline bool sh2_function_goes_on(uint32_t source, uint32_t target)
+{
+    const uint32_t area = UINT32_C(0xe0000000); /* The same memory, cached or not. */
+    return (target & ~area) > (source & ~area);
+}
 
 static inline Sh2FunctionResult sh2_function_finish_tails(Sh2FunctionContext *context, Sh2FunctionResult result)
 {

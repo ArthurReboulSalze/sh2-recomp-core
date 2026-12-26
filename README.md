@@ -33,6 +33,14 @@ changing bits are left out of `code_hash`, and `sh2_function_live_valid` says
 whether they hold declared values. An undeclared value runs nothing: the
 function returns `SH2_FUNCTION_UNIMPLEMENTED` before it.
 
+A generated function hands over to its caller only at safepoints. They follow from
+the program alone: one lies where a call arrives, and one at the target of a branch
+or jump that does not go forward. Which addresses are entries, and how a program is
+divided into images, changes no safepoint and no clock count. An interpreter that
+shares a program with generated code keeps to the same ones with
+`sh2_function_goes_on`, and finds the wait loops and byte copies that generated code
+takes as a whole in `sh2_recomp/function_patterns.h`.
+
 Strict execution checks the current fetch word at the guest PC before
 calling a generated function. The separately linked interpreter shares the
 instruction semantics and can continue after a catalog miss. Decode misses,

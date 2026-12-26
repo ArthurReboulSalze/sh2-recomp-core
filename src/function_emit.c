@@ -1,4 +1,5 @@
 #include "sh2_recomp/function.h"
+#include "sh2_recomp/function_patterns.h"
 #include "operation_source.h"
 
 #include <inttypes.h>
@@ -194,39 +195,12 @@ static void emit_idle_poll(FILE *out, const Body *body, Sh2Instruction branch, u
 {
     const Sh2FunctionImage *image = body->image;
     const uint32_t offset = target - image->base;
-    if (target >= pc || pc - target < 4 || pc - target > 6 || offset >= image->size || !body->local[offset / 2] ||
+    Sh2IdlePoll poll;
+    if (target >= pc || offset >= image->size || !sh2_function_idle_poll(image->bytes + offset, pc - target, &poll) ||
         any_live(image, target, pc + (branch.delayed ? 2 : 0)))
         return;
-
-    const Sh2Instruction load = decode(image, target);
-    const unsigned size = load.opcode == SH2_OP_MOV_B_LOAD ? 1 : load.opcode == SH2_OP_MOV_W_LOAD ? 2 : 0;
-    if (!size || load.rn == load.rm)
-        return;
-    uint32_t mask = size == 1 ? UINT32_C(0xff) : UINT32_C(0xffff);
-    if (pc - target == 6) {
-        const Sh2Instruction narrow = decode(image, target + 2);
-        if (narrow.opcode == SH2_OP_AND_IMM && load.rn == 0)
-            mask &= (uint32_t)narrow.immediate;
-        else if (narrow.opcode != (size == 1 ? SH2_OP_EXTU_B : SH2_OP_EXTU_W) ||
-                 narrow.rm != load.rn || narrow.rn != load.rn)
-            return;
-    }
-    const Sh2Instruction test = decode(image, pc - 2);
-    if (test.opcode == SH2_OP_TST_IMM && load.rn == 0)
-        mask &= (uint32_t)test.immediate;
-    else if (test.opcode != SH2_OP_TST_REG || test.rn != load.rn || test.rm != load.rn)
-        return;
-    if (branch.delayed) {
-        const Sh2Instruction slot = decode(image, pc + 2);
-        if (slot.opcode != SH2_OP_NOP && (slot.opcode != SH2_OP_MOV_IMM || slot.rn != load.rn))
-            return;
-    }
-
-    /* This loop loads one stable address and only writes scratch state. */
-    const bool wait_while_zero = branch.opcode == SH2_OP_BT || branch.opcode == SH2_OP_BT_S;
-    if (mask)
-        fprintf(out, "    SH2_IDLE(regs.r[%u], %u, UINT32_C(0x%04" PRIx32 "), %s);\n",
-                (unsigned)load.rm, size, mask, wait_while_zero ? "true" : "false");
+    fprintf(out, "    SH2_IDLE(regs.r[%u], %u, UINT32_C(0x%04" PRIx32 "), %s);\n",
+            poll.address, poll.size, poll.mask, poll.wait_while_zero ? "true" : "false");
 }
 
 static void emit_jump(FILE *out, const Body *body, uint32_t pc, uint32_t target)
@@ -236,11 +210,12 @@ static void emit_jump(FILE *out, const Body *body, uint32_t pc, uint32_t target)
         fprintf(out, "    const uint32_t target = SH2_PC(0x%08" PRIx32 ");\n"
                      "    SH2_TAIL(target, 0x%08" PRIx32 ", %s);\n", target, pc, body->name);
     } else if (body->local[offset / 2]) {
-        if (target <= pc)
+        if (!sh2_function_goes_on(pc, target))
             fprintf(out, "    SH2_SAFE(SH2_PC(0x%08" PRIx32 "));\n", target);
         fprintf(out, "    goto pc_%08" PRIx32 ";\n", target);
     } else if (body->graph->flags[offset / 2] & SH2_FUNCTION_ENTRY) {
-        fprintf(out, "    SH2_PUBLISH(SH2_PC(0x%08" PRIx32 ")); SH2_CHAIN(fn_%08" PRIx32 ");\n", target, target);
+        fprintf(out, "    SH2_PUBLISH(SH2_PC(0x%08" PRIx32 "));%s SH2_CHAIN(fn_%08" PRIx32 ");\n", target,
+                sh2_function_goes_on(pc, target) ? " context->goes_on = true;" : "", target);
     } else {
         fprintf(out, "    SH2_UNBOUND(0x%08" PRIx32 ", SH2_PC(0x%08" PRIx32 "));\n", pc, target);
     }
@@ -279,20 +254,11 @@ static void emit_indirect_jump(FILE *out, const Body *body, uint32_t pc, uint16_
     fprintf(out, "    default: SH2_UNBOUND(0x%08" PRIx32 ", destination);\n    }\n", pc);
 }
 
-static bool linear_byte_copy(const Body *body)
+static bool byte_copy(const Sh2FunctionImage *image, uint32_t pc)
 {
-    /* r4 = destination, r5 = source, r6 = count. Both pointers advance;
-       the return delay slot is a NOP. */
-    static const uint16_t code[] = {
-        0x6143, 0x6053, 0x6263, 0x6304, 0x2130, 0x4210, 0x8ffb, 0x7101, 0x000b, 0x0009
-    };
-    const size_t offset = body->entry - body->image->base;
-    if (sizeof(code) > body->image->size - offset)
-        return false;
-    for (unsigned i = 0; i < sizeof(code) / sizeof(*code); ++i)
-        if (image_word(body->image, body->entry + 2 * i) != code[i])
-            return false;
-    return !any_live(body->image, body->entry, body->entry + sizeof(code) - 2);
+    const size_t offset = pc - image->base;
+    return image->size - offset >= SH2_BYTE_COPY_BYTES && sh2_function_byte_copy(image->bytes + offset) &&
+           !any_live(image, pc, pc + SH2_BYTE_COPY_BYTES - 2);
 }
 
 static void emit_live_read(FILE *out, uint32_t pc)
@@ -434,8 +400,6 @@ static void emit_instruction(FILE *out, const Body *body, uint32_t pc, uint16_t 
 static void emit_body(FILE *out, const Body *body)
 {
     fprintf(out, "static Sh2FunctionResult fn_%08" PRIx32 "(Sh2FunctionContext *context)\n{\n", body->entry);
-    if (linear_byte_copy(body))
-        fprintf(out, "    SH2_BIND_LINEAR_COPY(0x%08" PRIx32 ");\n", body->entry);
     fprintf(out, "    context->fault_delay_pending = false; context->fault_delay_target = 0; context->exit_after_instruction = false;\n"
                  "    bool in_delay_slot = false; uint32_t delay_destination = 0;\n"
                  "    (void)in_delay_slot; (void)delay_destination;\n"
@@ -443,13 +407,16 @@ static void emit_body(FILE *out, const Body *body)
                  "    Sh2FunctionRegisters *state = &regs;\n"
                  "    (void)state;\n    uint64_t cost = 0, instructions = 0;\n"
                  "    uint32_t pc_bias = context->pc & 0x%08" PRIx32 ";\n"
-                 "    SH2_SAFE(SH2_PC(0x%08" PRIx32 ")); goto pc_%08" PRIx32 ";\n",
+                 "    if (context->goes_on) context->goes_on = false; else SH2_SAFE(SH2_PC(0x%08" PRIx32 "));\n"
+                 "    goto pc_%08" PRIx32 ";\n",
             body->image->alias_mask, body->entry, body->entry);
     for (size_t i = 0; i < body->graph->words; ++i) {
         if (!body->local[i])
             continue;
         const uint32_t pc = body->image->base + (uint32_t)(i * 2);
         fprintf(out, "pc_%08" PRIx32 ": {\n", pc);
+        if (byte_copy(body->image, pc))
+            fprintf(out, "    SH2_PUBLISH(SH2_PC(0x%08" PRIx32 ")); SH2_BIND_LINEAR_COPY(0x%08" PRIx32 "); regs = context->registers;\n", pc, pc);
         const Sh2LiveWord *live = sh2_function_live_word(body->image, pc);
         if (live) {
             emit_live_read(out, pc);
@@ -481,7 +448,7 @@ static void emit_support(FILE *out)
           "#define SH2_BUS_FAULT() do { context->fault_delay_pending = in_delay_slot; context->fault_delay_target = delay_destination; SH2_PUBLISH(op_pc); return SH2_FUNCTION_FAULT; } while (0)\n"
           "#define SH2_UNBOUND(at, target) do { SH2_PUBLISH(SH2_PC(at)); context->unbound_target = (target); context->has_unbound_target = true; return SH2_FUNCTION_FAULT; } while (0)\n"
           "#define SH2_RESOLVE(callee, target, at, name) const Sh2Function callee = name##_lookup(context, (target)); if (!callee) SH2_UNBOUND(at, target)\n"
-          "#define SH2_TAIL(target, at, name) do { SH2_RESOLVE(callee, target, at, name); if (context->tail_transfer) context->tail_transfer(context->user, &name##_image, SH2_PC(at), (target)); SH2_PUBLISH(target); SH2_CHAIN(callee); } while (0)\n"
+          "#define SH2_TAIL(target, at, name) do { SH2_RESOLVE(callee, target, at, name); if (context->tail_transfer) context->tail_transfer(context->user, &name##_image, SH2_PC(at), (target)); SH2_PUBLISH(target); context->goes_on = sh2_function_goes_on((at), (target)); SH2_CHAIN(callee); } while (0)\n"
           "#define sh2_op_register(c, i, v) (regs.r[i] = (v))\n"
           "#define sh2_op_t(c, v) (regs.sr = (regs.sr & ~1u) | ((v) ? 1u : 0u))\n"
           "#define sh2_literal_pc(s) literal_pc\n"

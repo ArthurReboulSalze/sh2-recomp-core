@@ -19,6 +19,15 @@ typedef struct {
     uint32_t source, target;
 } Sh2ObservedTarget;
 
+/* A code word the guest rewrites while it runs. The compiled code reads it
+   whenever control reaches it and executes the value that is there. */
+typedef struct {
+    uint32_t pc;            /* Canonical address of the word. */
+    uint16_t mask;          /* Bits that change: 0xffff, or 0xff00 or 0x00ff for one byte. */
+    const uint16_t *values; /* Every word this address may hold, the image's own included. */
+    size_t value_count;
+} Sh2LiveWord;
+
 typedef struct {
     uint32_t base;
     const uint8_t *bytes;
@@ -40,6 +49,9 @@ typedef struct {
     /* Qualified loader calls whose target lives in the current image. */
     const Sh2ObservedTarget *local_handoffs;
     size_t local_handoff_count;
+    /* Sorted by address. */
+    const Sh2LiveWord *live;
+    size_t live_count;
 } Sh2FunctionImage;
 
 typedef struct {
@@ -56,7 +68,13 @@ extern "C" {
 bool sh2_function_graph_build(const Sh2FunctionImage *image, Sh2FunctionGraph *out);
 void sh2_function_graph_destroy(Sh2FunctionGraph *graph);
 size_t sh2_observed_target_begin(const Sh2FunctionImage *image, uint32_t canonical_source);
-bool sh2_function_literal_target(const Sh2FunctionImage *image, uint32_t canonical_source, uint32_t *target);
+/* word is the instruction at canonical_source, or one of its live values. */
+bool sh2_function_literal_target(const Sh2FunctionImage *image, uint32_t canonical_source, uint16_t word, uint32_t *target);
+const Sh2LiveWord *sh2_function_live_word(const Sh2FunctionImage *image, uint32_t canonical_pc);
+/* Every word the instruction at canonical_pc may be. single holds the image's word when it never changes. */
+size_t sh2_function_words(const Sh2FunctionImage *image, uint32_t canonical_pc, uint16_t *single, const uint16_t **words);
+/* Why the image's live words cannot be compiled, or NULL. */
+const char *sh2_function_live_error(const Sh2FunctionImage *image, uint32_t *pc);
 
 #ifdef __cplusplus
 }

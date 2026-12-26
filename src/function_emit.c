@@ -32,12 +32,12 @@ static bool indirect_branch(Sh2Opcode opcode)
     return opcode == SH2_OP_JMP || opcode == SH2_OP_JSR || opcode == SH2_OP_BRAF || opcode == SH2_OP_BSRF;
 }
 
-static bool has_indirect_targets(const Sh2FunctionImage *image, uint32_t pc)
+static bool has_indirect_targets(const Sh2FunctionImage *image, uint32_t pc, uint16_t word)
 {
     const size_t first = sh2_observed_target_begin(image, pc);
     uint32_t literal;
     return (first < image->target_count && image->targets[first].source == pc) ||
-           sh2_function_literal_target(image, pc, &literal);
+           sh2_function_literal_target(image, pc, word, &literal);
 }
 
 static bool call(Sh2Opcode opcode)
@@ -81,9 +81,9 @@ static bool unobserved(const Sh2FunctionImage *image, uint32_t pc)
     return image->follow_static && !(image->observed[word / 8] & (1u << (word % 8)));
 }
 
-static void emit_operation(FILE *out, const Sh2FunctionImage *image, Sh2Instruction op,
-                           uint32_t pc, const char *literal)
+static void emit_operation(FILE *out, uint16_t word, uint32_t pc, const char *literal)
 {
+    const Sh2Instruction op = sh2_decode(word);
     fprintf(out, "    { enum { rn = %u, rm = %u, immediate = %d, displacement = %d };\n"
                  "      const uint32_t op_pc = SH2_PC(0x%08" PRIx32 ");\n"
                  "      const uint32_t literal_pc = %s;\n      (void)op_pc; (void)literal_pc;\n",
@@ -92,7 +92,7 @@ static void emit_operation(FILE *out, const Sh2FunctionImage *image, Sh2Instruct
     if (op.opcode == SH2_OP_CMP_HS || op.opcode == SH2_OP_CMP_HI ||
         op.opcode == SH2_OP_CMP_GE || op.opcode == SH2_OP_CMP_GT)
         fprintf(out, "      SH2_BIND_COMPARE(0x%08" PRIx32 ", 0x%04x, %s);\n",
-                pc, (unsigned)image_word(image, pc), operation);
+                pc, (unsigned)word, operation);
     else
         fprintf(out, "      %s;\n", operation);
     fprintf(out, "      ++cost; ++instructions;\n"
@@ -127,55 +127,75 @@ static bool enqueue(Body *body, uint32_t pc, bool tail)
     return true;
 }
 
+static bool enqueue_successors(Body *body, uint32_t pc, uint16_t word, FILE *errors)
+{
+    const Sh2Instruction op = sh2_decode(word);
+    const uint32_t fallthrough = pc + (op.delayed ? 4 : 2);
+    const uint32_t target = pc + 4 + (uint32_t)op.displacement;
+    const bool indirect = indirect_branch(op.opcode);
+    uint32_t unlowered_pc;
+    if (unlowered(body->image, op, pc, &unlowered_pc)) {
+        if (unobserved(body->image, pc))
+            return true;
+        fprintf(errors, "No function-native lowering at %08" PRIx32 "\n", unlowered_pc);
+        return false;
+    }
+    if (indirect) {
+        const uint32_t mask = body->image->alias_mask;
+        const size_t first = sh2_observed_target_begin(body->image, pc);
+        uint32_t literal;
+        const bool recovered = sh2_function_literal_target(body->image, pc, word, &literal);
+        /* Calls look up bound function entries. Jumps can also target
+           labels inside this body, so their successor list is required. */
+        if (!call(op.opcode) && !recovered && !unobserved(body->image, pc) &&
+            (first == body->image->target_count || body->image->targets[first].source != pc)) {
+            fprintf(errors, "No observed indirect target for function-native transfer at %08" PRIx32 "\n", pc);
+            return false;
+        }
+        if (recovered && !enqueue(body, literal & ~mask, true))
+            return false;
+        for (size_t j = first; j < body->image->target_count && body->image->targets[j].source == pc; ++j)
+            if (!enqueue(body, body->image->targets[j].target & ~mask, true))
+                return false;
+    }
+    if ((direct_branch(op.opcode) && !enqueue(body, target, true)) ||
+        (op.opcode != SH2_OP_BRA && !returns(op.opcode) &&
+         (!indirect || call(op.opcode)) && !enqueue(body, fallthrough, true))) {
+        fprintf(errors, "Unbound function-native successor at %08" PRIx32 "\n", pc);
+        return false;
+    }
+    return true;
+}
+
 static bool build_body(Body *body, FILE *errors)
 {
     enqueue(body, body->entry, false);
     for (size_t i = 0; i < body->queued; ++i) {
-        const uint32_t pc = body->queue[i];
-        const Sh2Instruction op = decode(body->image, pc);
-        const uint32_t fallthrough = pc + (op.delayed ? 4 : 2);
-        const uint32_t target = pc + 4 + (uint32_t)op.displacement;
-        const bool indirect = indirect_branch(op.opcode);
-        uint32_t unlowered_pc;
-        if (unlowered(body->image, op, pc, &unlowered_pc)) {
-            if (unobserved(body->image, pc))
-                continue;
-            fprintf(errors, "No function-native lowering at %08" PRIx32 "\n", unlowered_pc);
-            return false;
-        }
-        if (indirect) {
-            const uint32_t mask = body->image->alias_mask;
-            const size_t first = sh2_observed_target_begin(body->image, pc);
-            uint32_t literal;
-            const bool recovered = sh2_function_literal_target(body->image, pc, &literal);
-            /* Calls look up bound function entries. Jumps can also target
-               labels inside this body, so their successor list is required. */
-            if (!call(op.opcode) && !recovered && !unobserved(body->image, pc) &&
-                (first == body->image->target_count || body->image->targets[first].source != pc)) {
-                fprintf(errors, "No observed indirect target for function-native transfer at %08" PRIx32 "\n", pc);
+        const uint16_t *words;
+        uint16_t single;
+        const size_t count = sh2_function_words(body->image, body->queue[i], &single, &words);
+        for (size_t j = 0; j < count; ++j)
+            if (!enqueue_successors(body, body->queue[i], words[j], errors))
                 return false;
-            }
-            if (recovered && !enqueue(body, literal & ~mask, true))
-                return false;
-            for (size_t j = first; j < body->image->target_count && body->image->targets[j].source == pc; ++j)
-                if (!enqueue(body, body->image->targets[j].target & ~mask, true))
-                    return false;
-        }
-        if ((direct_branch(op.opcode) && !enqueue(body, target, true)) ||
-            (op.opcode != SH2_OP_BRA && !returns(op.opcode) &&
-             (!indirect || call(op.opcode)) && !enqueue(body, fallthrough, true))) {
-            fprintf(errors, "Unbound function-native successor at %08" PRIx32 "\n", pc);
-            return false;
-        }
     }
     return true;
+}
+
+/* Patterns over several instructions hold only for words that never change. */
+static bool any_live(const Sh2FunctionImage *image, uint32_t first, uint32_t last)
+{
+    for (uint32_t pc = first; pc <= last; pc += 2)
+        if (sh2_function_live_word(image, pc))
+            return true;
+    return false;
 }
 
 static void emit_idle_poll(FILE *out, const Body *body, Sh2Instruction branch, uint32_t pc, uint32_t target)
 {
     const Sh2FunctionImage *image = body->image;
     const uint32_t offset = target - image->base;
-    if (target >= pc || pc - target < 4 || pc - target > 6 || offset >= image->size || !body->local[offset / 2])
+    if (target >= pc || pc - target < 4 || pc - target > 6 || offset >= image->size || !body->local[offset / 2] ||
+        any_live(image, target, pc + (branch.delayed ? 2 : 0)))
         return;
 
     const Sh2Instruction load = decode(image, target);
@@ -239,13 +259,13 @@ static void emit_indirect_case(FILE *out, const Body *body, uint32_t pc, uint32_
     fputs("    }\n", out);
 }
 
-static void emit_indirect_jump(FILE *out, const Body *body, uint32_t pc)
+static void emit_indirect_jump(FILE *out, const Body *body, uint32_t pc, uint16_t word)
 {
     const Sh2FunctionImage *image = body->image;
     fputs("    switch (destination) {\n", out);
     const size_t first = sh2_observed_target_begin(image, pc);
     uint32_t literal;
-    bool has_literal = sh2_function_literal_target(image, pc, &literal);
+    bool has_literal = sh2_function_literal_target(image, pc, word, &literal);
     for (size_t j = first; j < image->target_count && image->targets[j].source == pc; ++j) {
         const uint32_t target = image->targets[j].target;
         if (j > first && target == image->targets[j - 1].target)
@@ -272,7 +292,143 @@ static bool linear_byte_copy(const Body *body)
     for (unsigned i = 0; i < sizeof(code) / sizeof(*code); ++i)
         if (image_word(body->image, body->entry + 2 * i) != code[i])
             return false;
-    return true;
+    return !any_live(body->image, body->entry, body->entry + sizeof(code) - 2);
+}
+
+static void emit_live_read(FILE *out, uint32_t pc)
+{
+    fprintf(out, "    uint32_t live_word; SH2_LIVE_WORD(0x%08" PRIx32 ", live_word);\n    switch (live_word) {\n", pc);
+}
+
+/* The slot of a delayed branch runs in the branch's own block, whichever word it holds. */
+static void emit_delay_slot(FILE *out, const Body *body, uint32_t pc)
+{
+    const Sh2LiveWord *live = sh2_function_live_word(body->image, pc);
+    if (!live) {
+        emit_operation(out, image_word(body->image, pc), pc, "destination + 2");
+        return;
+    }
+    emit_live_read(out, pc);
+    for (size_t i = 0; i < live->value_count; ++i) {
+        fprintf(out, "    case 0x%04x:\n", (unsigned)live->values[i]);
+        emit_operation(out, live->values[i], pc, "destination + 2");
+        fputs("    break;\n", out);
+    }
+    fprintf(out, "    default: context->fault_delay_pending = true; context->fault_delay_target = destination;\n"
+                 "    SH2_PUBLISH(SH2_PC(0x%08" PRIx32 ")); return SH2_FUNCTION_UNIMPLEMENTED;\n    }\n", pc);
+}
+
+/* One instruction up to its transfer to the next. Control never falls out of the emitted code. */
+static void emit_instruction(FILE *out, const Body *body, uint32_t pc, uint16_t word)
+{
+    const Sh2Instruction op = sh2_decode(word);
+    const uint32_t next = pc + (op.delayed ? 4 : 2);
+    const uint32_t branch = pc + 4 + (uint32_t)op.displacement;
+    const bool test = direct_test(op.opcode);
+    const bool indirect = indirect_branch(op.opcode);
+    char literal[40];
+    uint32_t unlowered_pc;
+    const bool unsupported = unlowered(body->image, op, pc, &unlowered_pc);
+    if (unsupported && unlowered_pc == pc) {
+        fprintf(out, "    SH2_PUBLISH(SH2_PC(0x%08" PRIx32 ")); return SH2_FUNCTION_UNIMPLEMENTED;\n",
+                unlowered_pc);
+        return;
+    }
+    if (op.opcode == SH2_OP_SLEEP) {
+        fprintf(out, "    cost += 3; ++instructions;\n"
+                     "    SH2_PUBLISH(SH2_PC(0x%08" PRIx32 ")); context->sleeping = true;\n"
+                     "    if (!context->service || !context->service(context)) return SH2_FUNCTION_EXIT;\n"
+                     "    regs = context->registers;\n", next);
+        emit_jump(out, body, pc, next);
+        return;
+    }
+    if (!direct_branch(op.opcode) && !indirect && !returns(op.opcode)) {
+        snprintf(literal, sizeof(literal), "SH2_PC(0x%08" PRIx32 ")", pc + 4);
+        emit_operation(out, word, pc, literal);
+        emit_jump(out, body, pc, next);
+        return;
+    }
+    if (test) {
+        const bool on_true = op.opcode == SH2_OP_BT || op.opcode == SH2_OP_BT_S;
+        fprintf(out, "    const bool taken = (regs.sr & 1) %s 0;\n", on_true ? "!=" : "==");
+    }
+    if (op.opcode == SH2_OP_RTS)
+        fputs("    const uint32_t destination = regs.pr;\n", out);
+    else if (op.opcode == SH2_OP_RTE)
+        fprintf(out, "    const uint32_t op_pc = SH2_PC(0x%08" PRIx32 ");\n"
+                     "    uint32_t destination, restored_sr;\n"
+                     "    SH2_READ(regs.r[15], 4, destination);\n"
+                     "    SH2_READ(regs.r[15] + 4, 4, restored_sr);\n"
+                     "    regs.r[15] += 8; regs.sr = restored_sr & SH2_SR_BITS; cost += 2;\n", pc);
+    else if (op.opcode == SH2_OP_BRAF || op.opcode == SH2_OP_BSRF)
+        fprintf(out, "    const uint32_t destination = SH2_PC(0x%08" PRIx32 ") + regs.r[%u];\n", pc + 4, (unsigned)op.rm);
+    else if (op.opcode == SH2_OP_JMP)
+        fprintf(out, "    const uint32_t destination = SH2_BIND_JUMP(0x%08" PRIx32 ", 0x%04x, regs.r[%u]);\n",
+                pc, (unsigned)word, (unsigned)op.rm);
+    else if (indirect)
+        fprintf(out, "    const uint32_t destination = regs.r[%u];\n", (unsigned)op.rm);
+    else if (op.delayed && test)
+        fprintf(out, "    const uint32_t destination = SH2_PC(taken ? 0x%08" PRIx32 " : 0x%08" PRIx32 ");\n", branch, next);
+    else if (op.delayed)
+        fprintf(out, "    const uint32_t destination = SH2_PC(0x%08" PRIx32 ");\n", branch);
+    if (call(op.opcode))
+        fprintf(out, "    regs.pr = SH2_PC(0x%08" PRIx32 ");\n", next);
+    fputs(test ? (op.delayed ? "    cost += taken ? 2 : 1;\n" : "    cost += taken ? 3 : 1;\n") :
+                 "    cost += 2;\n", out);
+    fputs("    ++instructions;\n", out);
+    if (op.delayed) {
+        /* RTE reads its frame before the slot. If a successful read
+           invalidated code, finish the branch but interpret its slot. */
+        fprintf(out, "    SH2_COMPLETED(SH2_PC(0x%08" PRIx32 "), true, destination);\n", pc + 2);
+        if (unsupported) {
+            fprintf(out, "    context->fault_delay_pending = true; context->fault_delay_target = destination;\n"
+                         "    SH2_PUBLISH(SH2_PC(0x%08" PRIx32 ")); return SH2_FUNCTION_UNIMPLEMENTED;\n", pc + 2);
+            return;
+        }
+        fputs("    in_delay_slot = true; delay_destination = destination;\n", out);
+        emit_delay_slot(out, body, pc + 2);
+        fputs("    in_delay_slot = false;\n", out);
+    }
+    if (indirect && !call(op.opcode) && !has_indirect_targets(body->image, pc, word)) {
+        fprintf(out, "    SH2_UNBOUND(0x%08" PRIx32 ", destination);\n", pc);
+    } else if (returns(op.opcode)) {
+        fputs("    SH2_PUBLISH(destination); return SH2_FUNCTION_RETURNED;\n", out);
+    } else if (call(op.opcode)) {
+        const uint32_t branch_offset = branch - body->image->base;
+        const bool direct_local = !indirect && branch_offset < body->image->size &&
+                                  (body->graph->flags[branch_offset / 2] & SH2_FUNCTION_ENTRY);
+        if (direct_local)
+            fprintf(out, "    const Sh2Function callee = fn_%08" PRIx32 ";\n", branch);
+        else
+            fprintf(out, "    SH2_RESOLVE(callee, destination, 0x%08" PRIx32 ", %s);\n", pc, body->name);
+        if (local_handoff(body->image, pc)) {
+            fprintf(out, "    if (context->restart_transfer && context->restart_transfer(context->user, "
+                         "&%s_image, SH2_PC(0x%08" PRIx32 "), destination)) {\n"
+                         "        SH2_PUBLISH(destination); return SH2_FUNCTION_RESTART;\n    }\n",
+                    body->name, pc);
+        } else if (!direct_local) {
+            fprintf(out, "    if (((destination & ~UINT32_C(0x%08" PRIx32 ")) - UINT32_C(0x%08" PRIx32 ")) >= %zu &&\n"
+                         "        context->restart_transfer && context->restart_transfer(context->user, "
+                         "&%s_image, SH2_PC(0x%08" PRIx32 "), destination)) {\n"
+                         "        SH2_PUBLISH(destination); return SH2_FUNCTION_RESTART;\n    }\n",
+                    body->image->alias_mask, body->image->base, body->image->size, body->name, pc);
+        }
+        fprintf(out, "    SH2_PUBLISH(destination);\n"
+                     "    const Sh2FunctionResult result = sh2_function_finish_tails(context, callee(context));\n"
+                     "    if (result != SH2_FUNCTION_RETURNED || context->pc != SH2_PC(0x%08" PRIx32 ")) return result;\n"
+                     "    regs = context->registers;\n", next);
+        emit_jump(out, body, pc, next);
+    } else if (indirect) {
+        emit_indirect_jump(out, body, pc, word);
+    } else if (test) {
+        fputs("    if (taken) {\n", out);
+        emit_idle_poll(out, body, op, pc, branch);
+        emit_jump(out, body, pc, branch);
+        fputs("    }\n", out);
+        emit_jump(out, body, pc, next);
+    } else {
+        emit_jump(out, body, pc, branch);
+    }
 }
 
 static void emit_body(FILE *out, const Body *body)
@@ -293,116 +449,19 @@ static void emit_body(FILE *out, const Body *body)
         if (!body->local[i])
             continue;
         const uint32_t pc = body->image->base + (uint32_t)(i * 2);
-        const Sh2Instruction op = decode(body->image, pc);
-        const uint32_t next = pc + (op.delayed ? 4 : 2);
-        const uint32_t branch = pc + 4 + (uint32_t)op.displacement;
-        const bool test = direct_test(op.opcode);
-        const bool indirect = indirect_branch(op.opcode);
         fprintf(out, "pc_%08" PRIx32 ": {\n", pc);
-        char literal[40];
-        uint32_t unlowered_pc;
-        const bool unsupported = unlowered(body->image, op, pc, &unlowered_pc);
-        if (unsupported && unlowered_pc == pc) {
-            fprintf(out, "    SH2_PUBLISH(SH2_PC(0x%08" PRIx32 ")); return SH2_FUNCTION_UNIMPLEMENTED;\n}\n",
-                    unlowered_pc);
-            continue;
-        }
-        if (op.opcode == SH2_OP_SLEEP) {
-            fprintf(out, "    cost += 3; ++instructions;\n"
-                         "    SH2_PUBLISH(SH2_PC(0x%08" PRIx32 ")); context->sleeping = true;\n"
-                         "    if (!context->service || !context->service(context)) return SH2_FUNCTION_EXIT;\n"
-                         "    regs = context->registers;\n", next);
-            emit_jump(out, body, pc, next);
-            fputs("}\n", out);
-            continue;
-        }
-        if (!direct_branch(op.opcode) && !indirect && !returns(op.opcode)) {
-            snprintf(literal, sizeof(literal), "SH2_PC(0x%08" PRIx32 ")", pc + 4);
-            emit_operation(out, body->image, op, pc, literal);
-            emit_jump(out, body, pc, next);
-            fputs("}\n", out);
-            continue;
-        }
-        if (test) {
-            const bool on_true = op.opcode == SH2_OP_BT || op.opcode == SH2_OP_BT_S;
-            fprintf(out, "    const bool taken = (regs.sr & 1) %s 0;\n", on_true ? "!=" : "==");
-        }
-        if (op.opcode == SH2_OP_RTS)
-            fputs("    const uint32_t destination = regs.pr;\n", out);
-        else if (op.opcode == SH2_OP_RTE)
-            fprintf(out, "    const uint32_t op_pc = SH2_PC(0x%08" PRIx32 ");\n"
-                         "    uint32_t destination, restored_sr;\n"
-                         "    SH2_READ(regs.r[15], 4, destination);\n"
-                         "    SH2_READ(regs.r[15] + 4, 4, restored_sr);\n"
-                         "    regs.r[15] += 8; regs.sr = restored_sr & SH2_SR_BITS; cost += 2;\n", pc);
-        else if (op.opcode == SH2_OP_BRAF || op.opcode == SH2_OP_BSRF)
-            fprintf(out, "    const uint32_t destination = SH2_PC(0x%08" PRIx32 ") + regs.r[%u];\n", pc + 4, (unsigned)op.rm);
-        else if (op.opcode == SH2_OP_JMP)
-            fprintf(out, "    const uint32_t destination = SH2_BIND_JUMP(0x%08" PRIx32 ", 0x%04x, regs.r[%u]);\n",
-                    pc, (unsigned)image_word(body->image, pc), (unsigned)op.rm);
-        else if (indirect)
-            fprintf(out, "    const uint32_t destination = regs.r[%u];\n", (unsigned)op.rm);
-        else if (op.delayed && test)
-            fprintf(out, "    const uint32_t destination = SH2_PC(taken ? 0x%08" PRIx32 " : 0x%08" PRIx32 ");\n", branch, next);
-        else if (op.delayed)
-            fprintf(out, "    const uint32_t destination = SH2_PC(0x%08" PRIx32 ");\n", branch);
-        if (call(op.opcode))
-            fprintf(out, "    regs.pr = SH2_PC(0x%08" PRIx32 ");\n", next);
-        fputs(test ? (op.delayed ? "    cost += taken ? 2 : 1;\n" : "    cost += taken ? 3 : 1;\n") :
-                     "    cost += 2;\n", out);
-        fputs("    ++instructions;\n", out);
-        if (op.delayed) {
-            /* RTE reads its frame before the slot. If a successful read
-               invalidated code, finish the branch but interpret its slot. */
-            fprintf(out, "    SH2_COMPLETED(SH2_PC(0x%08" PRIx32 "), true, destination);\n", pc + 2);
-            if (unsupported) {
-                fprintf(out, "    context->fault_delay_pending = true; context->fault_delay_target = destination;\n"
-                             "    SH2_PUBLISH(SH2_PC(0x%08" PRIx32 ")); return SH2_FUNCTION_UNIMPLEMENTED;\n}\n", pc + 2);
-                continue;
+        const Sh2LiveWord *live = sh2_function_live_word(body->image, pc);
+        if (live) {
+            emit_live_read(out, pc);
+            for (size_t j = 0; j < live->value_count; ++j) {
+                fprintf(out, "    case 0x%04x: {\n", (unsigned)live->values[j]);
+                emit_instruction(out, body, pc, live->values[j]);
+                fputs("    }\n", out);
             }
-            fputs("    in_delay_slot = true; delay_destination = destination;\n", out);
-            emit_operation(out, body->image, decode(body->image, pc + 2), pc + 2, "destination + 2");
-            fputs("    in_delay_slot = false;\n", out);
-        }
-        if (indirect && !call(op.opcode) && !has_indirect_targets(body->image, pc)) {
-            fprintf(out, "    SH2_UNBOUND(0x%08" PRIx32 ", destination);\n", pc);
-        } else if (returns(op.opcode)) {
-            fputs("    SH2_PUBLISH(destination); return SH2_FUNCTION_RETURNED;\n", out);
-        } else if (call(op.opcode)) {
-            const uint32_t branch_offset = branch - body->image->base;
-            const bool direct_local = !indirect && branch_offset < body->image->size &&
-                                      (body->graph->flags[branch_offset / 2] & SH2_FUNCTION_ENTRY);
-            if (direct_local)
-                fprintf(out, "    const Sh2Function callee = fn_%08" PRIx32 ";\n", branch);
-            else
-                fprintf(out, "    SH2_RESOLVE(callee, destination, 0x%08" PRIx32 ", %s);\n", pc, body->name);
-            if (local_handoff(body->image, pc)) {
-                fprintf(out, "    if (context->restart_transfer && context->restart_transfer(context->user, "
-                             "&%s_image, SH2_PC(0x%08" PRIx32 "), destination)) {\n"
-                             "        SH2_PUBLISH(destination); return SH2_FUNCTION_RESTART;\n    }\n",
-                        body->name, pc);
-            } else if (!direct_local) {
-                fprintf(out, "    if (((destination & ~UINT32_C(0x%08" PRIx32 ")) - UINT32_C(0x%08" PRIx32 ")) >= %zu &&\n"
-                             "        context->restart_transfer && context->restart_transfer(context->user, "
-                             "&%s_image, SH2_PC(0x%08" PRIx32 "), destination)) {\n"
-                             "        SH2_PUBLISH(destination); return SH2_FUNCTION_RESTART;\n    }\n",
-                        body->image->alias_mask, body->image->base, body->image->size, body->name, pc);
-            }
-            fprintf(out, "    SH2_PUBLISH(destination);\n"
-                         "    const Sh2FunctionResult result = sh2_function_finish_tails(context, callee(context));\n"
-                         "    if (result != SH2_FUNCTION_RETURNED || context->pc != SH2_PC(0x%08" PRIx32 ")) return result;\n"
-                         "    regs = context->registers;\n", next);
-            emit_jump(out, body, pc, next);
-        } else if (indirect) {
-            emit_indirect_jump(out, body, pc);
-        } else if (test) {
-            fputs("    if (taken) {\n", out);
-            emit_idle_poll(out, body, op, pc, branch);
-            emit_jump(out, body, pc, branch);
-            fputs("    }\n", out);
-            emit_jump(out, body, pc, next);
+            /* The engine takes the module away before another value can run. This is the last line. */
+            fprintf(out, "    default: SH2_PUBLISH(SH2_PC(0x%08" PRIx32 ")); return SH2_FUNCTION_UNIMPLEMENTED;\n    }\n", pc);
         } else {
-            emit_jump(out, body, pc, branch);
+            emit_instruction(out, body, pc, image_word(body->image, pc));
         }
         fputs("}\n", out);
     }
@@ -430,8 +489,9 @@ static void emit_support(FILE *out)
           "#define sh2_op_control(c, d, v) (*(d) = (v))\n"
           "#define sh2_retire(c, n) ((void)0)\n"
           "#define SH2_READ(a, n, value) do { const uint32_t address = (a); if (address & ((n) - 1)) SH2_BUS_FAULT(); if (!sh2_function_mapped_read(context, address, (n), &(value))) { SH2_COST(); if (!context->memory || !context->memory(context->user, address, (n), false, &(value))) SH2_BUS_FAULT(); } } while (0)\n"
+          "#define SH2_LIVE_WORD(at, value) do { if (!sh2_function_mapped_read(context, SH2_PC(at), 2, &(value))) (value) = ~UINT32_C(0); } while (0)\n"
           "#define sh2_op_load(c, i, a, n) do { uint32_t value; SH2_READ(a, n, value); regs.r[i] = sh2_extend_signed(value, (n)); } while (0)\n"
-          "#define sh2_op_store(c, a, v, n) do { const uint32_t address = (a); uint32_t value = (v); if (address & ((n) - 1)) SH2_BUS_FAULT(); if (!sh2_function_mapped_write(context, address, (n), value)) { SH2_COST(); if (!context->memory || !context->memory(context->user, address, (n), true, &value)) SH2_BUS_FAULT(); } } while (0)\n"
+          "#define sh2_op_store(c, a, v, n) do { const uint32_t address = (a); uint32_t value = (v); if (address & ((n) - 1)) SH2_BUS_FAULT(); if (!sh2_function_mapped_write(context, address, (n), value)) { SH2_COST(); context->access_pc = op_pc; if (!context->memory || !context->memory(context->user, address, (n), true, &value)) SH2_BUS_FAULT(); } } while (0)\n"
           "#define sh2_op_mov_l_pc(c, i, d) sh2_op_load(c, i, (literal_pc & ~3u) + (d), 4)\n"
           "#define sh2_op_mov_w_pc(c, i, d) sh2_op_load(c, i, literal_pc + (d), 2)\n"
           "#define sh2_op_load_postinc(c, i, j, n) do { sh2_op_load(c, i, regs.r[j], n); if (i != j) regs.r[j] += n; } while (0)\n"
@@ -458,8 +518,70 @@ static void emit_support(FILE *out)
           "#endif\n\n", out);
 }
 
+enum { CODE_WORD = SH2_FUNCTION_REACHED | SH2_FUNCTION_DELAY_SLOT };
+
+/* A declared word outside the compiled code is data, and needs nothing. */
+static bool compiled_live(const Sh2FunctionImage *image, const Sh2FunctionGraph *graph, const Sh2LiveWord *live)
+{
+    return (graph->flags[(live->pc - image->base) / 2] & CODE_WORD) != 0;
+}
+
+/* Every declared value must run natively wherever its word is an instruction, also unseen ones. */
+static bool check_live_words(FILE *errors, const char *name, const Sh2FunctionImage *image, const Sh2FunctionGraph *graph)
+{
+    bool ok = true;
+    for (size_t i = 0; i < image->live_count; ++i) {
+        const Sh2LiveWord *live = &image->live[i];
+        const unsigned flags = graph->flags[(live->pc - image->base) / 2];
+        if (!(flags & CODE_WORD))
+            fprintf(errors, "%s: live code word %08" PRIx32 " is outside the compiled code\n", name, live->pc);
+        for (size_t j = 0; j < live->value_count; ++j) {
+            const Sh2Instruction op = sh2_decode(live->values[j]);
+            uint32_t at;
+            if ((flags & SH2_FUNCTION_REACHED) && unlowered(image, op, live->pc, &at)) {
+                fprintf(errors, "%s: live code word %08" PRIx32 " cannot hold %04x, which has no native instruction at %08" PRIx32 "\n",
+                        name, live->pc, (unsigned)live->values[j], at);
+                ok = false;
+            }
+            if ((flags & SH2_FUNCTION_DELAY_SLOT) && !local_operation(op.opcode)) {
+                fprintf(errors, "%s: live code word %08" PRIx32 " cannot hold %04x, which may not run in a delay slot\n",
+                        name, live->pc, (unsigned)live->values[j]);
+                ok = false;
+            }
+        }
+    }
+    return ok;
+}
+
+static size_t emit_live_words(FILE *out, const char *name, const Sh2FunctionImage *image, const Sh2FunctionGraph *graph)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < image->live_count; ++i) {
+        const Sh2LiveWord *live = &image->live[i];
+        if (!compiled_live(image, graph, live))
+            continue;
+        fprintf(out, "%s", count++ ? "" : "\n");
+        fprintf(out, "static const uint16_t %s_live_%08" PRIx32 "[] = {", name, live->pc);
+        for (size_t j = 0; j < live->value_count; ++j)
+            fprintf(out, "%s0x%04x", j ? ", " : "", (unsigned)live->values[j]);
+        fputs("};\n", out);
+    }
+    if (!count)
+        return 0;
+    fprintf(out, "static const Sh2FunctionLiveWord %s_live[] = {\n", name);
+    for (size_t i = 0; i < image->live_count; ++i) {
+        const Sh2LiveWord *live = &image->live[i];
+        if (compiled_live(image, graph, live))
+            fprintf(out, "    {%" PRIu32 ", 0x%04x, %zu, %s_live_%08" PRIx32 "},\n",
+                    live->pc - image->base, (unsigned)live->mask, live->value_count, name, live->pc);
+    }
+    fputs("};\n", out);
+    return count;
+}
+
 static void emit_index(FILE *out, const char *name, const Sh2FunctionImage *image, const Sh2FunctionGraph *graph)
 {
+    const size_t live_count = emit_live_words(out, name, image, graph);
     size_t first = graph->words, last = 0;
     for (size_t i = 0; i < graph->words; ++i) {
         if (!(graph->flags[i] & SH2_FUNCTION_ENTRY))
@@ -476,27 +598,32 @@ static void emit_index(FILE *out, const char *name, const Sh2FunctionImage *imag
     size_t range_count = 0;
     uint64_t hash = SH2_FUNCTION_HASH_SEED;
     for (size_t i = 0; i < graph->words;) {
-        const unsigned code_flags = SH2_FUNCTION_REACHED | SH2_FUNCTION_DELAY_SLOT;
-        if (!(graph->flags[i] & code_flags)) {
+        if (!(graph->flags[i] & CODE_WORD)) {
             ++i;
             continue;
         }
         const size_t start = i++;
-        while (i < graph->words && (graph->flags[i] & code_flags))
+        while (i < graph->words && (graph->flags[i] & CODE_WORD))
             ++i;
         fprintf(out, "    {%zu, %zu},\n", start * 2, (i - start) * 2);
-        hash = sh2_function_hash_bytes(hash, image->bytes + start * 2, (i - start) * 2);
+        for (size_t at = start; at < i; ++at) {
+            const uint32_t pc = image->base + (uint32_t)at * 2;
+            const Sh2LiveWord *live = sh2_function_live_word(image, pc);
+            hash = sh2_function_hash_word(hash, image->bytes + at * 2, live ? live->mask : 0);
+        }
         ++range_count;
     }
     fprintf(out, "};\n\nconst Sh2FunctionCode %s_image = {\n"
                  "    .base = 0x%08" PRIx32 ", .size = %zu, .alias_mask = 0x%08" PRIx32 ",\n"
                  "    .hash = UINT64_C(0x%016" PRIx64 "), .code_hash = UINT64_C(0x%016" PRIx64 "),\n"
                  "    .first_entry = 0x%08" PRIx32 ", .index_words = %zu, .index = %s_index,\n"
-                 "    .code = %s_code, .code_count = %zu,\n};\n\n"
-                 "#define %s_lookup(context, pc) sh2_function_lookup_or_resolve(&%s_image, context, pc)\n\n",
+                 "    .code = %s_code, .code_count = %zu,\n",
             name, image->base, image->size, image->alias_mask,
             sh2_function_hash_bytes(SH2_FUNCTION_HASH_SEED, image->bytes, image->size), hash,
-            image->base + (uint32_t)first * 2, last - first + 1, name, name, range_count, name, name);
+            image->base + (uint32_t)first * 2, last - first + 1, name, name, range_count);
+    if (live_count)
+        fprintf(out, "    .live = %s_live, .live_count = %zu,\n", name, live_count);
+    fprintf(out, "};\n\n#define %s_lookup(context, pc) sh2_function_lookup_or_resolve(&%s_image, context, pc)\n\n", name, name);
 }
 
 bool sh2_emit_functions(FILE *out, FILE *errors, const char *name, const Sh2FunctionImage *image)
@@ -507,9 +634,19 @@ bool sh2_emit_functions(FILE *out, FILE *errors, const char *name, const Sh2Func
     if ((image->local_handoff_count && !image->local_handoffs) ||
         (image->follow_static && (!image->observed || image->observed_only)))
         return false;
+    uint32_t live_pc = 0;
+    const char *live_error = sh2_function_live_error(image, &live_pc);
+    if (live_error) {
+        fprintf(errors, "%s: live code word %08" PRIx32 ": %s\n", name, live_pc, live_error);
+        return false;
+    }
     Sh2FunctionGraph graph;
     if (!sh2_function_graph_build(image, &graph)) {
         fputs("Invalid SH-2 function image or entry evidence\n", errors);
+        return false;
+    }
+    if (!check_live_words(errors, name, image, &graph)) {
+        sh2_function_graph_destroy(&graph);
         return false;
     }
     for (size_t i = 0; i < image->local_handoff_count; ++i) {
@@ -534,15 +671,20 @@ bool sh2_emit_functions(FILE *out, FILE *errors, const char *name, const Sh2Func
             if (!(graph.flags[i] & SH2_FUNCTION_REACHED))
                 continue;
             const uint32_t pc = image->base + (uint32_t)(i * 2);
-            const Sh2Instruction op = decode(image, pc);
-            uint32_t unlowered_pc;
-            if (unlowered(image, op, pc, &unlowered_pc))
-                fprintf(errors, "No native instruction at %08" PRIx32 "; execution stops if reached\n", unlowered_pc);
-            else if (indirect_branch(op.opcode) && !has_indirect_targets(image, pc)) {
-                if (call(op.opcode))
-                    fprintf(errors, "Indirect call at %08" PRIx32 " has no recorded target; using bound native entries\n", pc);
-                else
-                    fprintf(errors, "No verified indirect jump target at %08" PRIx32 "; execution stops if reached\n", pc);
+            const uint16_t *words;
+            uint16_t single;
+            const size_t count = sh2_function_words(image, pc, &single, &words);
+            for (size_t j = 0; j < count; ++j) {
+                const Sh2Instruction op = sh2_decode(words[j]);
+                uint32_t unlowered_pc;
+                if (unlowered(image, op, pc, &unlowered_pc))
+                    fprintf(errors, "No native instruction at %08" PRIx32 "; execution stops if reached\n", unlowered_pc);
+                else if (indirect_branch(op.opcode) && !has_indirect_targets(image, pc, words[j])) {
+                    if (call(op.opcode))
+                        fprintf(errors, "Indirect call at %08" PRIx32 " has no recorded target; using bound native entries\n", pc);
+                    else
+                        fprintf(errors, "No verified indirect jump target at %08" PRIx32 "; execution stops if reached\n", pc);
+                }
             }
         }
     }

@@ -26,10 +26,73 @@ static bool executed(const Sh2FunctionImage *image, uint32_t canonical_pc)
     return (image->observed[word >> 3] & (1u << (word & 7))) != 0;
 }
 
-static Sh2Instruction decode_at(const Sh2FunctionImage *image, uint32_t pc)
+static uint16_t word_at(const Sh2FunctionImage *image, uint32_t pc)
 {
     const uint8_t *bytes = image->bytes + (pc - image->base);
-    return sh2_decode((uint16_t)((uint16_t)bytes[0] << 8 | bytes[1]));
+    return (uint16_t)((uint16_t)bytes[0] << 8 | bytes[1]);
+}
+
+static Sh2Instruction decode_at(const Sh2FunctionImage *image, uint32_t pc)
+{
+    return sh2_decode(word_at(image, pc));
+}
+
+const Sh2LiveWord *sh2_function_live_word(const Sh2FunctionImage *image, uint32_t pc)
+{
+    size_t first = 0, last = image->live_count;
+    while (first < last) {
+        const size_t mid = first + (last - first) / 2;
+        if (image->live[mid].pc == pc)
+            return &image->live[mid];
+        if (image->live[mid].pc < pc)
+            first = mid + 1;
+        else
+            last = mid;
+    }
+    return NULL;
+}
+
+size_t sh2_function_words(const Sh2FunctionImage *image, uint32_t pc, uint16_t *single, const uint16_t **words)
+{
+    const Sh2LiveWord *live = sh2_function_live_word(image, pc);
+    if (live) {
+        *words = live->values;
+        return live->value_count;
+    }
+    *single = word_at(image, pc);
+    *words = single;
+    return 1;
+}
+
+const char *sh2_function_live_error(const Sh2FunctionImage *image, uint32_t *pc)
+{
+    if (image->live_count && !image->live)
+        return "no list";
+    for (size_t i = 0; i < image->live_count; ++i) {
+        const Sh2LiveWord *live = &image->live[i];
+        *pc = live->pc;
+        if ((live->pc & 1) || live->pc - image->base >= image->size)
+            return "outside the image";
+        if (i && live[-1].pc >= live->pc)
+            return "out of order or declared twice";
+        if (live->mask != 0xffff && live->mask != 0xff00 && live->mask != 0x00ff)
+            return "the mask is neither the word nor one of its bytes";
+        if (!live->value_count || !live->values)
+            return "no values";
+        const uint16_t original = word_at(image, live->pc);
+        bool has_original = false;
+        for (size_t j = 0; j < live->value_count; ++j) {
+            if ((live->values[j] ^ original) & ~live->mask)
+                return "a value differs from the image outside the mask";
+            for (size_t k = 0; k < j; ++k)
+                if (live->values[k] == live->values[j])
+                    return "a value is declared twice";
+            has_original |= live->values[j] == original;
+        }
+        if (!has_original)
+            return "the image's own word is not among the values";
+    }
+    return NULL;
 }
 
 static void visit(Walk *walk, uint32_t pc, uint32_t target, bool entry)
@@ -78,11 +141,11 @@ size_t sh2_observed_target_begin(const Sh2FunctionImage *image, uint32_t canonic
     return first;
 }
 
-bool sh2_function_literal_target(const Sh2FunctionImage *image, uint32_t pc, uint32_t *target)
+bool sh2_function_literal_target(const Sh2FunctionImage *image, uint32_t pc, uint16_t word, uint32_t *target)
 {
     if (!image->follow_static || pc - image->base < 2 || !in_image(image, pc))
         return false;
-    const Sh2Instruction branch = decode_at(image, pc);
+    const Sh2Instruction branch = sh2_decode(word);
     if (branch.opcode != SH2_OP_JSR && branch.opcode != SH2_OP_JMP)
         return false;
 
@@ -104,12 +167,12 @@ bool sh2_function_literal_target(const Sh2FunctionImage *image, uint32_t pc, uin
     return true;
 }
 
-static void visit_indirect(Walk *walk, uint32_t pc, bool entry)
+static void visit_indirect(Walk *walk, uint32_t pc, uint16_t word, bool entry)
 {
     const Sh2FunctionImage *image = walk->image;
     const size_t first = sh2_observed_target_begin(image, pc);
     uint32_t literal;
-    const bool recovered = sh2_function_literal_target(image, pc, &literal);
+    const bool recovered = sh2_function_literal_target(image, pc, word, &literal);
     if (recovered)
         visit(walk, pc, literal, entry);
     if (!recovered && (first == image->target_count || image->targets[first].source != pc)) {
@@ -120,10 +183,10 @@ static void visit_indirect(Walk *walk, uint32_t pc, bool entry)
         visit(walk, pc, image->targets[i].target, entry);
 }
 
-static void walk_instruction(Walk *walk, uint32_t pc)
+static void walk_instruction(Walk *walk, uint32_t pc, uint16_t word)
 {
     const Sh2FunctionImage *image = walk->image;
-    const Sh2Instruction op = decode_at(image, pc);
+    const Sh2Instruction op = sh2_decode(word);
     if (op.opcode == SH2_OP_UNSUPPORTED) {
         *flag_at(walk, pc) |= SH2_FUNCTION_UNSUPPORTED;
         return;
@@ -154,10 +217,10 @@ static void walk_instruction(Walk *walk, uint32_t pc)
         visit(walk, pc, relative, false);
         break;
     case SH2_OP_JMP: case SH2_OP_BRAF:
-        visit_indirect(walk, pc, false);
+        visit_indirect(walk, pc, word, false);
         return;
     case SH2_OP_JSR: case SH2_OP_BSRF:
-        visit_indirect(walk, pc, true);
+        visit_indirect(walk, pc, word, true);
         break;
     case SH2_OP_RTS: case SH2_OP_RTE:
         return;
@@ -185,6 +248,9 @@ bool sh2_function_graph_build(const Sh2FunctionImage *image, Sh2FunctionGraph *o
     for (size_t i = 1; i < image->target_count; ++i)
         if (image->targets[i - 1].source > image->targets[i].source)
             return false;
+    uint32_t live_pc;
+    if (sh2_function_live_error(image, &live_pc))
+        return false;
 
     const size_t words = image->size / 2;
     uint32_t *pending = malloc(words * sizeof(*pending));
@@ -198,8 +264,14 @@ bool sh2_function_graph_build(const Sh2FunctionImage *image, Sh2FunctionGraph *o
     Walk walk = {.image = image, .graph = out, .pending = pending};
     for (size_t i = 0; i < image->entry_count; ++i)
         visit(&walk, image->entries[i] & ~image->alias_mask, image->entries[i], true);
-    while (walk.used)
-        walk_instruction(&walk, walk.pending[--walk.used]);
+    while (walk.used) {
+        const uint32_t pc = walk.pending[--walk.used];
+        const uint16_t *found;
+        uint16_t single;
+        const size_t count = sh2_function_words(image, pc, &single, &found);
+        for (size_t i = 0; i < count; ++i)
+            walk_instruction(&walk, pc, found[i]);
+    }
     free(pending);
 
     for (size_t i = 0; i < words; ++i) {

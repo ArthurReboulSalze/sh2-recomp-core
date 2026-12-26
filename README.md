@@ -21,6 +21,18 @@ pass that stream, without depending on the host C runtime's `fopen` x mode.
 Diagnostics remain on stderr. This changes output ownership only, not emitted
 code or the runtime API; existing file-output callers need no change.
 
+Some programs rewrite an instruction while they run: a routine that is
+returned from at once or not, or a branch with either condition. Each such
+word is declared with every value it may hold, `<address> <mask> <value>...`
+per line in `--live-words=<file>`, all hexadecimal. The mask is `ffff` for the
+word or `ff00` or `00ff` for one of its bytes. The function that contains the
+word reads it from mapped guest memory each time it runs and executes the
+value that is there. Every value must have a native instruction, also in a
+delay slot; generation fails otherwise. `Sh2FunctionCode` lists the words. Their
+changing bits are left out of `code_hash`, and `sh2_function_live_valid` says
+whether they hold declared values. An undeclared value runs nothing: the
+function returns `SH2_FUNCTION_UNIMPLEMENTED` before it.
+
 Strict execution checks the current fetch word at the guest PC before
 calling a generated function. The separately linked interpreter shares the
 instruction semantics and can continue after a catalog miss. Decode misses,

@@ -74,7 +74,7 @@ bool sh7604_dmac_write(Sh7604Dmac *dma, uint32_t address, unsigned size, uint32_
             }
             channel->control = (uint16_t)((value & ~(uint32_t)TRANSFER_END) | end);
             if (!(channel->control & CHANNEL_ENABLE))
-                channel->write_pending = false;
+                channel->accesses_done = 0;
             break;
         }
         }
@@ -91,7 +91,7 @@ bool sh7604_dmac_write(Sh7604Dmac *dma, uint32_t address, unsigned size, uint32_
         dma->operation_read &= dma->operation;
         if (!(dma->operation & MASTER_ENABLE))
             for (unsigned i = 0; i < SH7604_DMAC_CHANNELS; ++i)
-                dma->channels[i].write_pending = false;
+                dma->channels[i].accesses_done = 0;
         return true;
     }
     if (address == DMAOR + 8)
@@ -108,7 +108,7 @@ unsigned sh7604_dmac_next(const Sh7604Dmac *dma, unsigned requests)
         unsigned index = first ^ i;
         const Sh7604DmaChannel *channel = &dma->channels[index];
         if ((channel->control & (TRANSFER_END | CHANNEL_ENABLE)) == CHANNEL_ENABLE &&
-            (channel->write_pending || (channel->control & AUTO_REQUEST) || (requests & (1u << index))))
+            (channel->accesses_done || (channel->control & AUTO_REQUEST) || (requests & (1u << index))))
             return index;
     }
     return SH7604_DMAC_NONE;
@@ -126,7 +126,7 @@ static Sh2BusResult report_fault(Sh7604Dmac *dma, Sh7604DmaChannel *channel, Sh2
 {
     if (result == SH2_BUS_FAULT) {
         dma->operation |= ADDRESS_ERROR;
-        channel->write_pending = false;
+        channel->accesses_done = 0;
     }
     return result;
 }
@@ -136,28 +136,44 @@ Sh2BusResult sh7604_dmac_step(Sh7604Dmac *dma, unsigned index, const Sh2Bus *bus
     if (index >= SH7604_DMAC_CHANNELS)
         return SH2_BUS_FAULT;
     Sh7604DmaChannel *channel = &dma->channels[index];
-    const unsigned size = 1u << ((channel->control >> 10) & 3u);
+    const unsigned size_bits = (channel->control >> 10) & 3u;
     const unsigned source_mode = (channel->control >> 12) & 3u;
     const unsigned destination_mode = (channel->control >> 14) & 3u;
-    if (size > 4 || source_mode == 3 || destination_mode == 3 ||
+    /* A 16-byte unit is four longword reads, then four longword writes, and
+     * needs the alignment of a longword (table 4.6, note 2). */
+    const bool block = size_bits == 3;
+    const unsigned size = block ? 4u : 1u << size_bits;
+    const unsigned reads = block ? 4u : 1u;
+    /* TCR then counts longwords. A last unit with 1 to 3 left still reads
+     * four, but writes only those (9.3.8). Zero is the largest count. */
+    const unsigned writes = channel->count && channel->count < reads ? channel->count : reads;
+    if (source_mode == 3 || destination_mode == 3 ||
         (channel->control & SINGLE_ADDRESS) ||
         ((channel->source | channel->destination) & (size - 1)))
         return report_fault(dma, channel, SH2_BUS_FAULT);
 
-    if (!channel->write_pending) {
-        Sh2BusResult result = bus->read(user, channel->source, size, &channel->read_latch);
+    while (channel->accesses_done < reads + writes) {
+        const unsigned done = channel->accesses_done;
+        Sh2BusResult result;
+        if (done < reads) {
+            result = bus->read(user, channel->source + done * size, size, &channel->read_latch[done]);
+        } else {
+            /* A fixed destination takes every longword at the same address;
+             * otherwise a unit is laid out upwards, even when DAR goes down. */
+            const unsigned item = done - reads;
+            const uint32_t offset = destination_mode ? item * size : 0;
+            result = bus->write(user, channel->destination + offset, size, channel->read_latch[item]);
+        }
         if (result != SH2_BUS_OK)
             return report_fault(dma, channel, result);
-        channel->write_pending = true;
+        ++channel->accesses_done;
     }
-    Sh2BusResult result = bus->write(user, channel->destination, size, channel->read_latch);
-    if (result != SH2_BUS_OK)
-        return report_fault(dma, channel, result);
 
-    channel->write_pending = false;
-    advance_address(&channel->source, source_mode, size);
-    advance_address(&channel->destination, destination_mode, size);
-    channel->count = (channel->count - 1) & COUNT_MASK;
+    channel->accesses_done = 0;
+    /* The source of a 16-byte unit goes up whatever SM says (9.2.4). */
+    advance_address(&channel->source, block ? 1 : source_mode, reads * size);
+    advance_address(&channel->destination, destination_mode, reads * size);
+    channel->count = (channel->count - writes) & COUNT_MASK;
     if (!channel->count)
         channel->control |= TRANSFER_END;
     dma->last_channel = (uint8_t)index;
